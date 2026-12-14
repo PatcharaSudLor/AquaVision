@@ -1,0 +1,17 @@
+.venv/
+venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.ipynb_checkpoints/
+.DS_Store
+# ไม่ commit ภาพ Dataset และผลลัพธ์ (ไฟล์ใหญ่)
+dataset/*
+!dataset/.gitkeep
+!dataset/README.md
+input/*
+!input/.gitkeep
+output/*
+!output/.gitkeep
+results/*
+!results/.gitkeep

@@ -1,0 +1,91 @@
+import sys
+from pathlib import Path
+
+import cv2
+import numpy as np
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from auto_tune import estimate_noise, recommend
+from image_processing import enhance
+from evaluation import brightness
+
+
+def make(mean, spread, noise=0.0, tint=(1.0, 1.0, 1.0), size=(180, 240), seed=0):
+    rng = np.random.default_rng(seed)
+    base = cv2.GaussianBlur(rng.normal(0, 1, size).astype(np.float32), (0, 0), 8)
+    base = (base - base.min()) / (base.max() - base.min())
+    gray = mean - spread / 2 + base * spread
+    img = np.stack([gray * tint[0], gray * tint[1], gray * tint[2]], axis=-1)
+    img += rng.normal(0, noise, img.shape)
+    return np.clip(img, 0, 255).astype(np.uint8)
+
+
+def test_dark_image_gets_gamma_below_one_and_gets_brighter():
+    img = make(45, 70)
+    r = recommend(img)
+    assert r.cfg.gamma < 1.0
+    assert brightness(enhance(img, r.cfg)) > brightness(img)
+
+
+def test_bright_image_gets_gamma_at_or_above_one():
+    assert recommend(make(215, 60)).cfg.gamma >= 1.0
+
+
+def test_low_contrast_gets_stronger_clahe_than_high_contrast():
+    assert recommend(make(120, 60)).cfg.clahe_clip > recommend(make(120, 230)).cfg.clahe_clip
+
+
+def test_noisy_gets_stronger_denoise_than_clean():
+    clean, noisy = recommend(make(120, 150, noise=0.0)), recommend(make(120, 150, noise=14.0))
+    assert estimate_noise(cv2.cvtColor(make(120, 150, noise=14.0), cv2.COLOR_BGR2GRAY)) > 6
+    assert noisy.cfg.denoise_strength > clean.cfg.denoise_strength or clean.cfg.denoise_method == "none"
+    assert noisy.cfg.sharpen_amount <= 0.4
+
+
+def test_color_kept_by_default_but_hint_given_for_strong_cast():
+    img = make(120, 150, tint=(0.9, 0.8, 0.1))
+    r = recommend(img)
+    assert r.cfg.color_method == "none" and r.color_hint
+    assert recommend(img, include_color=True).cfg.color_method != "none"
+
+
+def test_neutral_image_has_no_color_hint():
+    r = recommend(make(120, 150))
+    assert r.cfg.color_method == "none" and r.color_hint is None
+
+
+def test_values_fit_ui_sliders():
+    for img in (make(30, 40), make(230, 40), make(120, 200, noise=20), make(120, 200, tint=(0.9, 0.7, 0.05))):
+        c = recommend(img, include_color=True).cfg
+        assert 1 <= c.denoise_strength <= 3 and 0 <= c.clahe_clip <= 6 and c.clahe_tile in range(4, 17, 2)
+        assert 0.4 <= c.gamma <= 2.0 and 0 <= c.sharpen_amount <= 2 and 0.5 <= c.sharpen_sigma <= 4
+        assert abs(c.clahe_clip * 2 - round(c.clahe_clip * 2)) < 1e-6
+        assert abs(c.sharpen_sigma * 2 - round(c.sharpen_sigma * 2)) < 1e-6
+
+
+def test_extreme_images_do_not_crash():
+    for v in (0, 255):
+        recommend(np.full((64, 64, 3), v, np.uint8))
+    recommend(np.zeros((2, 2, 3), np.uint8))
+
+
+def test_auto_color_is_partial_and_keeps_blue_water_blue():
+    """ภาพน้ำสีฟ้าเด่น: ค่าแนะนำต้องแก้สีแค่บางส่วน และน้ำต้องยังเป็นโทนน้ำเงิน (ไม่เทา/ม่วง)"""
+    img = make(120, 150, tint=(1.0, 0.55, 0.15))
+    c = recommend(img, include_color=True).cfg
+    assert c.color_method != "none" and 0 < c.color_strength < 1
+    out = enhance(img, c)
+    b, g, r = out.reshape(-1, 3).mean(axis=0)
+    assert b > r * 1.3
+
+
+def test_color_strength_blend():
+    from color_correction import apply_color_correction, gray_world
+    img = make(120, 150, tint=(1.0, 0.55, 0.15))
+    assert np.array_equal(apply_color_correction(img, "gray_world", 1.0), gray_world(img))
+    assert np.array_equal(apply_color_correction(img, "gray_world", 0.0), img)
+    half = apply_color_correction(img, "gray_world", 0.5).astype(float)
+    mid = (img.astype(float) + gray_world(img).astype(float)) / 2
+    assert np.abs(half - mid).max() <= 1.5
