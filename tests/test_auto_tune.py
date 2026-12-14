@@ -89,3 +89,23 @@ def test_color_strength_blend():
     half = apply_color_correction(img, "gray_world", 0.5).astype(float)
     mid = (img.astype(float) + gray_world(img).astype(float)) / 2
     assert np.abs(half - mid).max() <= 1.5
+
+
+def test_guard_limits_amplified_jpeg_blocking():
+    """ภาพน้ำเรียบที่เป็น JPEG มีรอยบล็อกจาง: ค่าเริ่มต้นจะขยายรอยบล็อก ระบบตรวจกันต้องลดลงมาให้อยู่ในเกณฑ์"""
+    from auto_tune import MAX_ROUGHNESS_GAIN
+    rng = np.random.default_rng(3)
+    h, w = 192, 256
+    g = np.linspace(40, 140, h, dtype=np.float32)[:, None] * np.ones((1, w), np.float32)
+    g += cv2.resize(rng.normal(0, 1.2, (h // 8, w // 8)).astype(np.float32), (w, h), interpolation=cv2.INTER_NEAREST)
+    img = np.stack([g * 1.6, g * 0.9, g * 0.2], axis=-1).clip(0, 255).astype(np.uint8)
+    img = cv2.imdecode(cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, 60])[1], cv2.IMREAD_COLOR)
+    r = recommend(img)
+    assert r.findings["roughness_gain_before_guard"] > MAX_ROUGHNESS_GAIN   # เงื่อนไขตั้งต้น: ระบบตรวจกันต้องได้ทำงานจริง
+    assert r.findings["roughness_gain"] <= MAX_ROUGHNESS_GAIN + 0.3
+    assert r.cfg.sharpen_amount <= 0.5 and r.cfg.denoise_method == "bilateral"
+
+
+def test_blurry_image_does_not_get_aggressive_sharpen():
+    blurry = cv2.GaussianBlur(make(120, 150), (0, 0), 6)
+    assert recommend(blurry).cfg.sharpen_amount <= 0.8

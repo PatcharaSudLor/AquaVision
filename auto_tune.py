@@ -16,11 +16,12 @@ import numpy as np
 from color_correction import apply_color_correction
 from enhancement import clahe_lab, gamma_luminance
 from filters import denoise
-from image_processing import PipelineConfig
+from image_processing import PipelineConfig, run_pipeline
 
 TARGET_L = 118.0   # ความสว่างเฉลี่ย (ช่อง L แบบ 8 บิต) ที่ถือว่าพอเหมาะ
 RED_STRONG = 0.35  # สัดส่วน R/(ค่าเฉลี่ย G,B) ต่ำกว่านี้ = ช่องแดงหายไปมาก
 RED_MILD = 0.60
+MAX_ROUGHNESS_GAIN = 2.0  # ยอมให้บริเวณเรียบ 'หยาบขึ้น' ได้ไม่เกินกี่เท่า (Noise/รอยบล็อก JPEG ที่ถูกขยาย)
 
 
 @dataclass
@@ -56,6 +57,19 @@ def sharpness_norm(gray: np.ndarray, side: int = 640) -> float:
     if s < 1.0:
         gray = cv2.resize(gray, (int(w * s), int(h * s)), interpolation=cv2.INTER_AREA)
     return float(cv2.Laplacian(gray, cv2.CV_64F).var())
+
+
+def flat_mask(gray: np.ndarray) -> np.ndarray:
+    """บริเวณเรียบของภาพ (Gradient ต่ำสุด 40%) เช่น น้ำลึก/ท้องฟ้า ซึ่ง Noise และรอยบล็อก JPEG เห็นชัดที่สุด"""
+    sm = cv2.GaussianBlur(gray.astype(np.float32), (0, 0), 1.5)
+    grad = cv2.magnitude(cv2.Sobel(sm, cv2.CV_32F, 1, 0), cv2.Sobel(sm, cv2.CV_32F, 0, 1))
+    return grad < np.percentile(grad, 40)
+
+
+def roughness(gray: np.ndarray, mask: np.ndarray) -> float:
+    """ความหยาบละเอียดในบริเวณเรียบ = ส่วนเบี่ยงเบนมาตรฐานของ (ภาพ - ภาพเบลอ)"""
+    g = gray.astype(np.float32)
+    return float((g - cv2.GaussianBlur(g, (0, 0), 2.0))[mask].std())
 
 
 def red_ratio(img: np.ndarray) -> float:
@@ -149,11 +163,50 @@ def recommend(img: np.ndarray, include_color: bool = False) -> Recommendation:
     # ---- 5. Sharpen ----
     sharp = sharpness_norm(cv2.cvtColor(img, cv2.COLOR_BGR2GRAY))
     findings["sharpness"] = sharp
-    amount = 1.2 if sharp < 60 else 0.8 if sharp < 250 else 0.5 if sharp < 800 else 0.3
+    amount = 0.8 if sharp < 250 else 0.5 if sharp < 800 else 0.3
     if sigma >= 6:
         amount = min(amount, 0.4)
     cfg.sharpen_amount = _round(amount, 0.1)
     cfg.sharpen_sigma = float(np.clip(_round(1.5 * max(img.shape[:2]) / 1024.0, 0.5), 1.0, 3.0))
     sdesc = "ค่อนข้างเบลอ" if sharp < 60 else "คมปานกลาง" if sharp < 250 else "คมอยู่แล้ว"
-    reasons.append(f"ภาพ{sdesc} → Sharpen {cfg.sharpen_amount:g}")
+    reasons.append(f"ภาพ{sdesc} → Sharpen {cfg.sharpen_amount:g}"
+                   + (" (ไม่เร่งแรง เพราะภาพเบลอมักเป็นภาพความละเอียดต่ำ การเร่งจะขยายรอยบล็อก)" if sharp < 60 else ""))
+
+    # ---- 6. ตรวจกัน Noise/รอยบล็อก JPEG ถูกขยายเกินไป (ลองใช้ค่าจริงแล้ววัดผล) ----
+    mask = flat_mask(cv2.cvtColor(img, cv2.COLOR_BGR2GRAY))
+    base = max(roughness(cv2.cvtColor(img, cv2.COLOR_BGR2GRAY), mask), 1.0)
+
+    def gain(c):
+        out = run_pipeline(img, c)[-1][1]
+        return roughness(cv2.cvtColor(out, cv2.COLOR_BGR2GRAY), mask) / base
+
+    g0 = g = gain(cfg)
+    findings["roughness_gain_before_guard"] = g0
+    moves: list[str] = []
+    for _ in range(10):
+        if g <= MAX_ROUGHNESS_GAIN:
+            break
+        if cfg.sharpen_amount > 0.5:
+            cfg.sharpen_amount, m = 0.5, "ลด Sharpen เหลือ 0.5"
+        elif cfg.denoise_method == "none":
+            cfg.denoise_method, cfg.denoise_strength, m = "bilateral", 1, "เปิด Bilateral ความแรง 1"
+        elif cfg.denoise_strength < 2:
+            cfg.denoise_strength, m = 2, "เพิ่ม Bilateral เป็นความแรง 2"
+        elif cfg.clahe_clip > 1.0:
+            cfg.clahe_clip, m = cfg.clahe_clip - 0.5, f"ลด CLAHE เหลือ {cfg.clahe_clip - 0.5:g}"
+        elif cfg.sharpen_amount > 0.2:
+            cfg.sharpen_amount, m = 0.2, "ลด Sharpen เหลือ 0.2"
+        elif cfg.sharpen_amount > 0:
+            cfg.sharpen_amount, m = 0.0, "ปิด Sharpen"
+        elif cfg.clahe_clip > 0.5:
+            cfg.clahe_clip, m = cfg.clahe_clip - 0.5, f"ลด CLAHE เหลือ {cfg.clahe_clip - 0.5:g}"
+        else:
+            break
+        moves.append(m)
+        g = gain(cfg)
+    findings["roughness_gain"] = g
+    if moves:
+        reasons.append(f"ตรวจพบว่าค่าเริ่มต้นทำให้บริเวณเรียบ (เช่น น้ำลึก) หยาบขึ้น {g0:.1f} เท่า "
+                       f"ซึ่งมักเป็น Noise หรือรอยบล็อก JPEG ที่ถูกขยาย → {', '.join(moves)} "
+                       f"(เหลือ {g:.1f} เท่า)")
     return Recommendation(cfg=cfg, findings=findings, reasons=reasons, color_hint=color_hint)
