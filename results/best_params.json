@@ -1,0 +1,24 @@
+{
+  "params": {
+    "target_l": 112.769,
+    "gamma_damping": 0.797,
+    "clahe_scale": 0.556,
+    "contrast_bias": 35.169,
+    "sharpen_scale": 1.13,
+    "noise_scale": 0.5,
+    "max_roughness_gain": 3.0
+  },
+  "meta": {
+    "created": "2026-12-14T15:02:29",
+    "dataset_pairs": 890,
+    "seed": 42,
+    "max_side": 640,
+    "trials": 60,
+    "val_ssim_tuned": 0.8943413261035312,
+    "val_ssim_default": 0.8436404188266095,
+    "n_test": 134,
+    "mean_delta_ssim": 0.055082808082260286,
+    "ci95": 0.009644682545192317,
+    "win_rate": 0.835820895522388
+  }
+}

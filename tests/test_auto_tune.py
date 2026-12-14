@@ -109,3 +109,80 @@ def test_guard_limits_amplified_jpeg_blocking():
 def test_blurry_image_does_not_get_aggressive_sharpen():
     blurry = cv2.GaussianBlur(make(120, 150), (0, 0), 6)
     assert recommend(blurry).cfg.sharpen_amount <= 0.8
+
+
+# ---------- Calibration ----------
+def test_tuneparams_roundtrip_and_clamping():
+    from auto_tune import PARAM_RANGES, TuneParams
+    p = TuneParams.from_dict({"target_l": 999, "clahe_scale": -5, "bogus": 1})
+    assert p.target_l == PARAM_RANGES["target_l"][1] and p.clahe_scale == PARAM_RANGES["clahe_scale"][0]
+    assert TuneParams.from_dict(TuneParams().to_dict()) == TuneParams()
+
+
+def test_default_params_do_not_change_behavior():
+    from auto_tune import TuneParams
+    img = make(60, 80, noise=3.0)
+    assert recommend(img).cfg == recommend(img, params=TuneParams()).cfg
+
+
+def test_each_knob_moves_the_output():
+    from auto_tune import TuneParams
+    dark = make(45, 70)
+    assert recommend(dark, params=TuneParams(target_l=138)).cfg.gamma < recommend(dark, params=TuneParams(target_l=102)).cfg.gamma
+    assert recommend(make(120, 60), params=TuneParams(clahe_scale=0.5)).cfg.clahe_clip < recommend(make(120, 60)).cfg.clahe_clip
+    assert recommend(make(120, 150), params=TuneParams(sharpen_scale=0.4)).cfg.sharpen_amount < recommend(make(120, 150)).cfg.sharpen_amount
+    noisy = make(120, 150, noise=6.0)
+    assert recommend(noisy, params=TuneParams(noise_scale=2.0)).cfg.denoise_strength >= recommend(noisy).cfg.denoise_strength
+
+
+def test_load_params_handles_missing_and_broken_files(tmp_path):
+    from auto_tune import load_params
+    assert load_params(tmp_path / "nope.json") is None
+    bad = tmp_path / "bad.json"
+    bad.write_text("{not json", encoding="utf-8")
+    assert load_params(bad) is None
+    good = tmp_path / "good.json"
+    good.write_text('{"params": {"target_l": 125}}', encoding="utf-8")
+    assert load_params(good).target_l == 125.0
+
+
+def _make_pairs(tmp_path, n=14):
+    raw_dir, ref_dir = tmp_path / "raw", tmp_path / "ref"
+    raw_dir.mkdir(); ref_dir.mkdir()
+    for i in range(n):
+        ref = make(130, 150, seed=i, size=(96, 128))
+        rng = np.random.default_rng(100 + i)
+        raw = np.clip(ref.astype(np.float32) * np.array([0.9, 0.7, 0.35]) * 0.6 + rng.normal(0, 2, ref.shape), 0, 255).astype(np.uint8)
+        cv2.imwrite(str(raw_dir / f"img{i:02d}.jpg"), raw)       # นามสกุลต่างกันโดยตั้งใจ: ต้องจับคู่ตามชื่อได้
+        cv2.imwrite(str(ref_dir / f"IMG{i:02d}.png"), ref)       # ตัวพิมพ์ต่างกันด้วย
+    return raw_dir, ref_dir
+
+
+def test_calibrate_end_to_end_on_synthetic_pairs(tmp_path):
+    import calibrate
+    from auto_tune import PARAM_RANGES, load_params
+    raw_dir, ref_dir = _make_pairs(tmp_path)
+    assert len(calibrate.find_pairs(str(raw_dir), str(ref_dir))) == 14
+    out = tmp_path / "res"
+    res = calibrate.main(["--raw", str(raw_dir), "--ref", str(ref_dir), "--out", str(out), "--trials", "4", "--train-size", "6",
+                          "--top-k", "2", "--max-side", "128", "--workers", "1"])
+    for f in ("best_params.json", "calibration_log.csv", "calibration_test.csv", "split.json"):
+        assert (out / f).exists(), f
+    tuned = load_params(out / "best_params.json")
+    assert tuned is not None
+    for k, (lo, hi) in PARAM_RANGES.items():
+        assert lo <= getattr(tuned, k) <= hi
+    log = __import__("pandas").read_csv(out / "calibration_log.csv")
+    assert len(log) == 5 and log.loc[0, "target_l"] == 118.0          # แถวแรก = ค่าเดิมเสมอ
+    split = __import__("json").loads((out / "split.json").read_text(encoding="utf-8"))
+    assert not (set(split["train"]) & set(split["test"])) and not (set(split["val"]) & set(split["test"]))
+    assert {"Original (ไม่ปรับ)", "Auto: ค่าเดิม", "Auto: ค่าที่จูน"} <= set(res["table"]["method"])
+
+
+def test_calibrate_is_reproducible(tmp_path):
+    import calibrate
+    raw_dir, ref_dir = _make_pairs(tmp_path)
+    args = ["--raw", str(raw_dir), "--ref", str(ref_dir), "--trials", "3", "--train-size", "6", "--top-k", "2", "--max-side", "128", "--workers", "1"]
+    a = calibrate.main(args + ["--out", str(tmp_path / "a")])["params"]
+    b = calibrate.main(args + ["--out", str(tmp_path / "b")])["params"]
+    assert a == b

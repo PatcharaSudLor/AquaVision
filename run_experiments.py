@@ -10,7 +10,7 @@ from pathlib import Path
 import cv2
 import pandas as pd
 
-from auto_tune import recommend
+from auto_tune import load_params, recommend
 from evaluation import evaluate_all
 from image_processing import METHODS, enhance, resize_max_side
 
@@ -30,6 +30,7 @@ def main():
     if not files:
         raise SystemExit(f"ไม่พบไฟล์ภาพใน {args.input}")
 
+    tuned = load_params()
     rows = []
     for i, path in enumerate(files, 1):
         img = cv2.imread(str(path))
@@ -53,6 +54,9 @@ def main():
                 cv2.imwrite(str(d / f"{path.stem}.png"), out)
         auto = enhance(img, recommend(img).cfg)  # ค่าแนะนำอัตโนมัติ (คงสีเดิม)
         rows.append({"image": path.name, "method": "Auto (ค่าแนะนำ)", **evaluate_all(auto, ref)})
+        if tuned is not None:
+            auto_t = enhance(img, recommend(img, params=tuned).cfg)
+            rows.append({"image": path.name, "method": "Auto (จูนแล้ว)", **evaluate_all(auto_t, ref)})
         if args.save_images:
             d = Path("output") / "Auto"
             d.mkdir(parents=True, exist_ok=True)

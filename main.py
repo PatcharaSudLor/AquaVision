@@ -11,7 +11,7 @@ from PIL import Image
 
 from descriptions import (CLAHE_INFO, COLOR_INFO, COLOR_LABELS, COLOR_STRENGTH_INFO, DENOISE_INFO,
                           GAMMA_INFO, SHARPEN_INFO, explain_pipeline)
-from auto_tune import recommend
+from auto_tune import TuneParams, load_params, recommend
 from evaluation import evaluate_all
 from image_processing import (METHODS, PipelineConfig, bgr2rgb, encode_png,
                               load_image_bytes, run_battle, run_pipeline)
@@ -122,8 +122,8 @@ def cached_battle(img, names: tuple):
 
 
 @st.cache_data(show_spinner=False)
-def cached_recommend(img, include_color: bool):
-    return recommend(img, include_color)
+def cached_recommend(img, include_color: bool, params: dict | None = None):
+    return recommend(img, include_color, TuneParams.from_dict(params) if params else None)
 
 
 @st.cache_data(show_spinner=False)
@@ -135,7 +135,7 @@ def cached_metrics(img, ref):
 DEFAULTS = {
     "color_method": "none", "color_strength": 1.0, "denoise_method": "bilateral", "denoise_strength": 1,
     "clahe_clip": 2.0, "clahe_tile": 8, "gamma": 0.9,
-    "sharpen_amount": 0.8, "sharpen_sigma": 1.5, "max_side": 1024, "auto_color": False,
+    "sharpen_amount": 0.8, "sharpen_sigma": 1.5, "max_side": 1024, "auto_color": False, "use_tuned": True,
 }
 for _k, _v in DEFAULTS.items():  # ตั้งค่าเริ่มต้นผ่าน session_state (วิดเจ็ตด้านล่างจึงไม่ต้องระบุ value)
     st.session_state.setdefault(_k, _v)
@@ -157,6 +157,11 @@ def apply_reco_cb():
             st.session_state[k] = d[k]
 
 
+def flag_reapply():
+    """ติ๊กเปลี่ยนตัวเลือกของค่าแนะนำ -> ใช้ค่าแนะนำใหม่ทันทีหลังคำนวณเสร็จ"""
+    st.session_state["_reapply"] = True
+
+
 sb = st.sidebar
 sb.markdown('<div class="brand">AquaVision</div>', unsafe_allow_html=True)
 sb.caption("ปรับปรุงและวิเคราะห์คุณภาพภาพถ่ายใต้น้ำ")
@@ -169,8 +174,13 @@ max_side = sb.slider("ด้านยาวสุดของภาพ (px)", 48
 
 sb.markdown("### ค่าแนะนำสำหรับภาพนี้")
 sb.caption("ระบบวิเคราะห์ความสว่าง Contrast Noise ความคม และโทนสีของภาพ แล้วเลือกค่าให้อัตโนมัติ")
-include_color = sb.checkbox("รวมการแก้สีในค่าแนะนำ", key="auto_color",
+include_color = sb.checkbox("รวมการแก้สีในค่าแนะนำ", key="auto_color", on_change=flag_reapply,
                             help="ปิดไว้ = คงสีเดิมเสมอ เปิด = ถ้าภาพติดโทนเขียว/ฟ้าจัด ระบบจะเลือกวิธีปรับสมดุลสีให้")
+tuned_params = load_params()  # ค่าที่จูนจาก Dataset (results/best_params.json) ถ้ามี
+use_tuned = False
+if tuned_params is not None:
+    use_tuned = sb.checkbox("ใช้พารามิเตอร์ที่จูนจาก Dataset", key="use_tuned", on_change=flag_reapply,
+                            help="ปิด = ใช้กฎตั้งต้นที่เขียนเอง เปิด = ใช้ตัวเลขที่ calibrate.py จูนจากภาพที่มีภาพอ้างอิง")
 try:
     sb.button("ใช้ค่าแนะนำสำหรับภาพนี้", type="primary", on_click=apply_reco_cb,
               disabled=uploaded is None, width="stretch")
@@ -184,11 +194,13 @@ if uploaded is not None:
     try:
         raw_bytes = uploaded.getvalue()
         img = cached_decode(raw_bytes, max_side)
-        reco = cached_recommend(img, include_color)
+        reco = cached_recommend(img, include_color, tuned_params.to_dict() if use_tuned else None)
         img_id = getattr(uploaded, "file_id", None) or hashlib.md5(raw_bytes).hexdigest()
         st.session_state["_reco_cfg"] = reco.cfg.as_dict()
         if st.session_state.get("_img_id") != img_id:  # ภาพใหม่ -> ใช้ค่าแนะนำทันที
             st.session_state["_img_id"] = img_id
+            apply_reco_cb()
+        elif st.session_state.pop("_reapply", False):  # เพิ่งติ๊กเปลี่ยนตัวเลือกค่าแนะนำ
             apply_reco_cb()
     except ValueError as e:
         decode_error = str(e)
@@ -296,6 +308,8 @@ with tab_enh:
             st.markdown(f"- {line}")
         if reco.color_hint:
             st.info(reco.color_hint)
+        if use_tuned:
+            st.caption("ค่านี้ใช้พารามิเตอร์ที่จูนจาก Dataset (results/best_params.json)")
         st.caption("ค่าแนะนำเป็นการประเมินจากสถิติของภาพ เป็นจุดเริ่มต้นที่ดี แต่ความสวยเป็นเรื่องของรสนิยม ปรับต่อได้เสมอ")
 
     with st.expander("ปรับอะไรไปบ้างในภาพนี้ (ตามค่าที่ตั้งอยู่ตอนนี้)", expanded=False):
